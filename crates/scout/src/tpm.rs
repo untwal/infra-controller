@@ -62,9 +62,39 @@ pub(crate) fn set_tpm_max_auth_fail() -> Result<(), CarbideClientError> {
     Ok(())
 }
 
-/// Clears the TPM storage hierarchies via TPM2_Clear (lockout authorization), after dictionary
-/// lockout setup.
+/// TPM device file a TCTI string targets (e.g. `device:/dev/tpmrm0` -> `/dev/tpmrm0`), or None
+/// for socket TCTIs (swtpm/mssim), which have no file to stat.
+fn tpm_device_path(tpm_path: &str) -> Option<&str> {
+    let conf = tpm_path.strip_prefix("device:").unwrap_or(tpm_path);
+    conf.starts_with("/dev/").then_some(conf)
+}
+
+/// Clear the TPM storage hierarchies via TPM2_Clear. On a host with no TPM (device file absent)
+/// there is nothing to clear, so skip rather than fail; a present TPM that fails to clear is
+/// still a hard error.
 pub(crate) fn clear_tpm(tpm_path: &str) -> Result<(), CarbideClientError> {
+    if let Some(dev) = tpm_device_path(tpm_path) {
+        match Path::new(dev).try_exists() {
+            // Absent device file: host has no TPM, nothing to clear.
+            Ok(false) => {
+                tracing::warn!(
+                    device = %dev,
+                    "clear_tpm: TPM device absent; skipping TPM2_Clear (host has no TPM)"
+                );
+                return Ok(());
+            }
+            // Present: fall through and clear it.
+            Ok(true) => {}
+            // try_exists distinguishes a real IO/permission failure from absence, so do
+            // not silently skip the clear in that case.
+            Err(e) => {
+                return Err(CarbideClientError::TpmError(format!(
+                    "clear_tpm: cannot stat TPM device {dev}: {e}"
+                )));
+            }
+        }
+    }
+
     set_tpm_max_auth_fail()?;
 
     let mut ctx = attest::create_context_from_path(tpm_path).map_err(|e| {
@@ -162,6 +192,29 @@ mod tests {
                 *want_recovery,
                 "message={message:?}"
             );
+        }
+    }
+
+    #[test]
+    fn tpm_device_path_cases() {
+        let cases: &[(&str, Option<&str>)] = &[
+            // `device:` TCTI prefix is stripped, leaving the device file to stat
+            ("device:/dev/tpmrm0", Some("/dev/tpmrm0")),
+            ("device:/dev/tpm0", Some("/dev/tpm0")),
+            // a bare /dev path with no TCTI prefix is accepted as-is
+            ("/dev/tpmrm0", Some("/dev/tpmrm0")),
+            // socket TCTIs (swtpm/mssim) have no device file to stat
+            ("mssim:host=localhost,port=2321", None),
+            ("swtpm:path=/tmp/swtpm-sock", None),
+            // must be an exact `/dev/` prefix, not merely contain it
+            ("/devfoo/tpm0", None),
+            // degenerate inputs
+            ("device:", None),
+            ("", None),
+        ];
+
+        for (input, want) in cases {
+            assert_eq!(tpm_device_path(input), *want, "input={input:?}");
         }
     }
 }
