@@ -1805,9 +1805,16 @@ impl SiteExplorer {
         let load_start = Instant::now();
         let mut txn = self.txn_begin().await?;
 
-        let underlay_segments =
+        // BMCs that share a host network end up preallocated on a HostInband
+        // segment, so include those alongside Underlay. That keeps the BMC
+        // interface visible to the set of endpoints we scan.
+        let mut scannable_segments =
             db::network_segment::list_segment_ids(&mut txn, Some(NetworkSegmentType::Underlay))
                 .await?;
+        scannable_segments.extend(
+            db::network_segment::list_segment_ids(&mut txn, Some(NetworkSegmentType::HostInband))
+                .await?,
+        );
         let explored_endpoints = db::explored_endpoints::find_all(txn.as_pgconn()).await?;
         let expected_switches = db::expected_switch::find_all(&mut txn).await?;
         let expected_machines = db::expected_machine::find_all(&mut txn).await?;
@@ -1977,21 +1984,21 @@ impl SiteExplorer {
         );
 
         let build_index_start = Instant::now();
-        let underlay_interfaces: Vec<MachineInterfaceSnapshot> = interfaces
+        let scannable_interfaces: Vec<MachineInterfaceSnapshot> = interfaces
             .into_iter()
             .filter(|iface| {
-                underlay_segments.contains(&iface.segment_id)
+                scannable_segments.contains(&iface.segment_id)
                     && (iface.machine_id.is_none() || iface.interface_type == InterfaceType::Bmc)
             })
             .collect();
-        let underlay_interface_count = underlay_interfaces.len();
+        let scannable_interface_count = scannable_interfaces.len();
         metrics.record_update_explored_endpoints_count(
-            "underlay_interfaces",
-            underlay_interface_count,
+            "scannable_interfaces",
+            scannable_interface_count,
         );
 
-        // Start an index of all underlay interfaces, expected machines, expected power shelves, and expected switches.
-        let index = ExploredEndpointIndex::builder(explored_endpoints, underlay_interfaces)
+        // Start an index of all scannable interfaces, expected machines, expected power shelves, and expected switches.
+        let index = ExploredEndpointIndex::builder(explored_endpoints, scannable_interfaces)
             .with_expected_machines(expected_machines)
             .with_expected_switches(expected_switches)
             .with_expected_power_shelves(expected_power_shelves)
