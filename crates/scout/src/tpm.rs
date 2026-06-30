@@ -69,29 +69,42 @@ fn tpm_device_path(tpm_path: &str) -> Option<&str> {
     conf.starts_with("/dev/").then_some(conf)
 }
 
+/// What `clear_tpm` should do for a given TCTI.
+enum TpmClearTarget<'a> {
+    /// Socket TCTI (swtpm/mssim, no file to stat), or a device TCTI whose file is present:
+    /// there is a TPM to clear.
+    Clear,
+    /// Device TCTI whose file is absent: the host has no TPM, so there is nothing to clear.
+    NoDevice { device: &'a str },
+}
+
+/// Classify a TCTI for `clear_tpm`. A device file that cannot be stat'd (a real IO/permission
+/// error, as distinct from plain absence) is a hard error, not a silent skip.
+fn tpm_clear_target(tpm_path: &str) -> Result<TpmClearTarget<'_>, CarbideClientError> {
+    let Some(device) = tpm_device_path(tpm_path) else {
+        return Ok(TpmClearTarget::Clear);
+    };
+    match Path::new(device).try_exists() {
+        Ok(true) => Ok(TpmClearTarget::Clear),
+        Ok(false) => Ok(TpmClearTarget::NoDevice { device }),
+        Err(e) => Err(CarbideClientError::TpmError(format!(
+            "clear_tpm: cannot stat TPM device {device}: {e}"
+        ))),
+    }
+}
+
 /// Clear the TPM storage hierarchies via TPM2_Clear. On a host with no TPM (device file absent)
 /// there is nothing to clear, so skip rather than fail; a present TPM that fails to clear is
 /// still a hard error.
 pub(crate) fn clear_tpm(tpm_path: &str) -> Result<(), CarbideClientError> {
-    if let Some(dev) = tpm_device_path(tpm_path) {
-        match Path::new(dev).try_exists() {
-            // Absent device file: host has no TPM, nothing to clear.
-            Ok(false) => {
-                tracing::warn!(
-                    device = %dev,
-                    "clear_tpm: TPM device absent; skipping TPM2_Clear (host has no TPM)"
-                );
-                return Ok(());
-            }
-            // Present: fall through and clear it.
-            Ok(true) => {}
-            // try_exists distinguishes a real IO/permission failure from absence, so do
-            // not silently skip the clear in that case.
-            Err(e) => {
-                return Err(CarbideClientError::TpmError(format!(
-                    "clear_tpm: cannot stat TPM device {dev}: {e}"
-                )));
-            }
+    match tpm_clear_target(tpm_path)? {
+        TpmClearTarget::Clear => {}
+        TpmClearTarget::NoDevice { device } => {
+            tracing::warn!(
+                device = %device,
+                "clear_tpm: TPM device absent; skipping TPM2_Clear (host has no TPM)"
+            );
+            return Ok(());
         }
     }
 
@@ -216,5 +229,24 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(tpm_device_path(input), *want, "input={input:?}");
         }
+    }
+
+    #[test]
+    fn tpm_clear_target_cases() {
+        // socket TCTI: no device file to stat, always clearable
+        assert!(matches!(
+            tpm_clear_target("mssim:host=localhost,port=2321"),
+            Ok(TpmClearTarget::Clear)
+        ));
+        // present device file: clearable (/dev/null always exists on the test host)
+        assert!(matches!(
+            tpm_clear_target("device:/dev/null"),
+            Ok(TpmClearTarget::Clear)
+        ));
+        // absent device file: host has no TPM, nothing to clear
+        assert!(matches!(
+            tpm_clear_target("/dev/nico-nonexistent-tpm"),
+            Ok(TpmClearTarget::NoDevice { .. })
+        ));
     }
 }
